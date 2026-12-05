@@ -103,12 +103,26 @@ def _by_hold_days(unit: ChartUnit) -> Bucket | None:
     if unit.opened_at is None or unit.closed_at is None or unit.excluded_from_duration:
         return None
     days = (unit.closed_at.date() - unit.opened_at.date()).days
-    if days == 0:
-        return Bucket(key="intraday", label="Intraday", sort=(0,))
-    for i, limit in enumerate([1, 3, 7, 14, 30, 90], start=1):
-        if days <= limit:
-            return Bucket(key=f"<={limit}d", label=f"{limit} day{'s' if limit > 1 else ''} or less", sort=(i,))
-    return Bucket(key=">90d", label="Over 90 days", sort=(7,))
+    for i, (low, high, key, label) in enumerate(_HOLD_DAY_BANDS):
+        if low <= days <= high:
+            return Bucket(key=key, label=label, sort=(i,))
+    return None
+
+
+#: Calendar days from open to close, in bands that do not overlap: each
+#: trade lands in exactly one. The labels name the range, not just the upper
+#: limit — "30 days or less" read as if it included every shorter hold. Keys
+#: are unchanged so saved filters keep working.
+_HOLD_DAY_BANDS: list[tuple[int, float, str, str]] = [
+    (0, 0, "intraday", "Intraday"),
+    (1, 1, "<=1d", "1 day"),
+    (2, 3, "<=3d", "2–3 days"),
+    (4, 7, "<=7d", "4–7 days"),
+    (8, 14, "<=14d", "8–14 days"),
+    (15, 30, "<=30d", "15–30 days"),
+    (31, 90, "<=90d", "31–90 days"),
+    (91, float("inf"), ">90d", "Over 90 days"),
+]
 
 
 def _by_symbol(unit: ChartUnit) -> Bucket | None:

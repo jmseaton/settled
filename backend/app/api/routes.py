@@ -26,7 +26,7 @@ from app.flex.errors import FlexError
 from app.flex.sync import refresh_benchmark_prices, run_sync, sync_health
 from app.importer.option_events import assignment_alert, serialize_event
 from app.importer.pipeline import import_file, import_tlg_file
-from app.journal.anchors import anchor_key_for_trade
+from app.journal.anchors import anchor_key_for_group, anchor_key_for_trade
 from app.journal.manual import (
     ManualEntryError,
     create_manual_fill,
@@ -77,7 +77,7 @@ from app.parsers.flex import FlexParseError, parse_flex
 from app.parsers.tlg import TlgParseError
 from app.performance.epoch import resolve_epoch
 from app.performance.service import CurveVariant, build_performance, rebuild_benchmark_shadow
-from app.stats.engine import DayStat, TradeStat, compute_pnl_summary, compute_ratios
+from app.stats.engine import TradeStat, compute_pnl_summary, compute_ratios, day_stats_from_trades
 from app.stats.groups import compute_segmented_risk_stats
 from app.stats.source import trade_stats_for_mode
 from app.stats.snapshots import rebuild_daily_snapshots
@@ -591,15 +591,10 @@ def _load_stat_inputs(db: Session, account: str, book: str | None, mode: Analysi
         .order_by(DailySnapshot.trading_day)
         .all()
     )
-    day_stats = [
-        DayStat(
-            trading_day=s.trading_day,
-            realized_net=float(s.realized_net),
-            realized_gross=float(s.realized_gross),
-            cumulative_net_pnl=float(s.cumulative_net_pnl),
-        )
-        for s in snapshots
-    ]
+    # The snapshots give the calendar (including days with no closes); the
+    # amounts come from the same filtered trades as the totals, so a book
+    # filter applies to the monthly and daily figures too.
+    day_stats = day_stats_from_trades(trade_stats, [s.trading_day for s in snapshots])
     return trade_stats, day_stats
 
 
@@ -1340,6 +1335,12 @@ def create_note(payload: dict, account_id: str | None = None, db: Session = Depe
                 "This trade's opening leg is synthetic, so a note on it would be lost on the "
                 "next import. Note the day or the strategy group instead (§5.5).",
             )
+    elif scope == NoteScope.GROUP and scope_ref and str(scope_ref).isdigit():
+        # Groups are re-derived with new ids on every import; the anchor is
+        # what lets the note find its group again afterwards.
+        group = db.get(TradeGroup, int(scope_ref))
+        if group is not None and group.account_id == account:
+            anchor = anchor_key_for_group(db, group)
 
     note = write_note(db, account, scope, scope_ref, payload.get("body_md") or "", anchor_key=anchor)
     db.commit()

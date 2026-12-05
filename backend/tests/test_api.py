@@ -95,6 +95,17 @@ def test_stats_defaults_to_options_income_book(client):
     assert pooled["pnl"]["total_net_pnl"] != body["pnl"]["total_net_pnl"]
 
 
+def test_monthly_figures_respect_the_book_filter(client):
+    """The months must add up to the total they sit beside. They used to
+    come from account-wide daily snapshots, so a book-filtered view counted
+    every other book's P&L in its months but not in its total."""
+    _upload(client)
+    for params in ({}, {"book": ""}, {"book": "Holdings"}, {"mode": "LEG"}):
+        pnl = client.get("/api/stats", params=params).json()["pnl"]
+        assert sum(pnl["monthly_pnl"].values()) == pytest.approx(pnl["total_net_pnl"], abs=0.01), params
+        assert sum(pnl["yearly_pnl"].values()) == pytest.approx(pnl["total_net_pnl"], abs=0.01), params
+
+
 def test_equity_curve_is_monotonic_in_days(client):
     _upload(client)
     items = client.get("/api/equity-curve").json()["items"]

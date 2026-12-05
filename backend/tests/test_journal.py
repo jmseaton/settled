@@ -135,6 +135,30 @@ def test_a_trade_note_survives_a_reimport(client_with_flex):
     assert kept["scope_ref"] is not None, "reattached to the rebuilt trade"
 
 
+def test_a_group_note_survives_a_reimport(client_with_flex):
+    """Groups are rebuilt with new ids on every import, exactly like trades.
+    A note keyed only on the id was orphaned by the next sync."""
+    groups = client_with_flex.get("/api/groups").json()["items"]
+    group = next(g for g in groups if g["leg_count"] >= 2)
+    client_with_flex.post(
+        "/api/notes",
+        json={"scope": "GROUP", "scope_ref": str(group["id"]), "body_md": "Rolled for credit."},
+    )
+
+    _reimport(client_with_flex)
+
+    rebuilt = {g["id"]: g for g in client_with_flex.get("/api/groups").json()["items"]}
+    notes = client_with_flex.get("/api/notes", params={"scope": "GROUP"}).json()["items"]
+    kept = next(n for n in notes if "Rolled" in n["body_md"])
+    assert kept["scope_ref"] is not None
+    now = rebuilt[int(kept["scope_ref"])]
+    assert (now["strategy_type"], now["opened_at"], now["net_pnl"]) == (
+        group["strategy_type"],
+        group["opened_at"],
+        group["net_pnl"],
+    ), "reattached to the same spread, not just any group"
+
+
 def test_editing_an_auto_draft_makes_it_yours(client_with_flex):
     """§5.4 auto-drafts a note on an assignment. Once edited it is no longer
     a draft, so an untouched auto-note is never mistaken for something the

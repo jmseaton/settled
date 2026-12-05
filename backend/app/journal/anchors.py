@@ -78,3 +78,76 @@ def build_anchor_index(db: Session, account_id: str) -> dict[str, int]:
         for trade_id, identifiers in by_trade.items()
         if identifiers
     }
+
+
+# --- groups -----------------------------------------------------------------
+#
+# Groups are deleted and re-derived on every import just like trades, so a
+# note on a group needs the same treatment: an anchor built from something
+# the broker issued. A spread's anchor is its member trades' opening
+# execution ids. An assignment chain owns no legs; its anchor is the
+# broker's identity for the assignment or exercise event it was built from,
+# which is the key option events are upserted on and so survives too.
+
+
+def _group_anchor(identifiers: list[str]) -> str:
+    return anchor_key_from_identifiers(["group", *identifiers])
+
+
+def _chain_anchor(instrument_id: int, occurred_on, broker_trade_id: str | None) -> str:
+    return anchor_key_from_identifiers(
+        ["chain", f"{instrument_id}|{occurred_on.isoformat()}|{broker_trade_id or ''}"]
+    )
+
+
+def anchor_key_for_group(db: Session, group) -> str | None:
+    from app.models.enums import StrategyType
+    from app.models.option_event import OptionEvent
+
+    if group.strategy_type == StrategyType.ASSIGNMENT_CHAIN:
+        event = db.query(OptionEvent).filter(OptionEvent.trade_group_id == group.id).first()
+        if event is None:
+            return None
+        return _chain_anchor(event.instrument_id, event.occurred_on, event.broker_trade_id)
+
+    identifiers: list[str] = []
+    for trade in group.legs:
+        identifiers.extend(opening_identifiers(db, trade))
+    return _group_anchor(identifiers) if identifiers else None
+
+
+def build_group_anchor_index(db: Session, account_id: str) -> dict[str, int]:
+    """`anchor_key -> group_id` for every anchorable group in the account."""
+    from app.models.option_event import OptionEvent
+    from app.models.trade_group import TradeGroup
+
+    index: dict[str, int] = {}
+
+    rows = (
+        db.query(Trade.trade_group_id, Execution.transaction_id, Execution.broker_trade_id)
+        .join(TradeExecution, TradeExecution.trade_id == Trade.id)
+        .join(Execution, TradeExecution.execution_id == Execution.id)
+        .filter(
+            Trade.account_id == account_id,
+            Trade.trade_group_id.isnot(None),
+            TradeExecution.leg_role == LegRole.OPEN,
+        )
+        .all()
+    )
+    by_group: dict[int, list[str]] = {}
+    for group_id, transaction_id, broker_trade_id in rows:
+        by_group.setdefault(group_id, []).append(transaction_id or broker_trade_id)
+    for group_id, identifiers in by_group.items():
+        index[_group_anchor(identifiers)] = group_id
+
+    events = (
+        db.query(OptionEvent)
+        .join(TradeGroup, OptionEvent.trade_group_id == TradeGroup.id)
+        .filter(OptionEvent.account_id == account_id)
+        .all()
+    )
+    for event in events:
+        index[_chain_anchor(event.instrument_id, event.occurred_on, event.broker_trade_id)] = (
+            event.trade_group_id
+        )
+    return index

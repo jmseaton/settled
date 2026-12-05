@@ -554,3 +554,167 @@ def test_the_chain_is_absent_from_segmented_risk(client_with_flex):
     _upload(client_with_flex, _short_put_assigned())
     segments = client_with_flex.get("/api/stats/risk", params={"book": ""}).json()["segments"]
     assert "ASSIGNMENT_CHAIN" not in {s["strategy_type"] for s in segments}
+
+
+# --- Draft notes across resyncs ---------------------------------------------
+#
+# Chains are deleted and rebuilt with a new id on every import. The draft
+# note used to be keyed on that id, so each sync wrote another copy and
+# stranded the last one. It is now keyed on the assignment event itself.
+
+
+def _chain(client) -> dict:
+    groups = client.get("/api/groups").json()["items"]
+    return next(g for g in groups if g["strategy_type"] == "ASSIGNMENT_CHAIN")
+
+
+def _auto_drafts(client) -> list[dict]:
+    notes = client.get("/api/notes", params={"scope": "GROUP"}).json()["items"]
+    return [n for n in notes if n["body_md"].startswith("**Auto-draft")]
+
+
+def test_a_resync_does_not_stack_a_second_draft(client_with_flex):
+    _upload(client_with_flex, _short_put_assigned())
+    first_chain = _chain(client_with_flex)
+
+    _upload(client_with_flex, _short_put_assigned(), name="resync-1.xml")
+    _upload(client_with_flex, _short_put_assigned(), name="resync-2.xml")
+    chain = _chain(client_with_flex)
+
+    drafts = _auto_drafts(client_with_flex)
+    assert chain["id"] != first_chain["id"], "the chain really was rebuilt"
+    assert len(drafts) == 1
+    assert drafts[0]["scope_ref"] == str(chain["id"]), "follows the rebuilt chain"
+
+
+def test_an_untouched_draft_tracks_the_chain_as_it_moves(client_with_flex):
+    """Written while the stock is still held, the draft shows the option leg
+    alone; once the stock is sold it shows the whole episode."""
+    _upload(client_with_flex, _short_put_assigned(disposal=False))
+    before = _auto_drafts(client_with_flex)[0]["body_md"]
+
+    _upload(client_with_flex, _short_put_assigned(), name="disposed.xml")
+    drafts = _auto_drafts(client_with_flex)
+
+    assert len(drafts) == 1
+    assert drafts[0]["body_md"] != before
+    assert f"{_chain(client_with_flex)['net_pnl']:,.2f}" in drafts[0]["body_md"]
+
+
+def test_an_edited_draft_is_never_rewritten(client_with_flex):
+    _upload(client_with_flex, _short_put_assigned(disposal=False))
+    draft = _auto_drafts(client_with_flex)[0]
+    edited = draft["body_md"] + "\n\nI meant to take the shares."
+    client_with_flex.put(f"/api/notes/{draft['id']}", json={"body_md": edited})
+
+    _upload(client_with_flex, _short_put_assigned(), name="disposed.xml")
+
+    notes = client_with_flex.get("/api/notes", params={"scope": "GROUP"}).json()["items"]
+    mine = next(n for n in notes if n["id"] == draft["id"])
+    assert mine["body_md"] == edited
+    assert mine["draft"] is False
+    assert mine["scope_ref"] == str(_chain(client_with_flex)["id"])
+    assert len(notes) == 1, "an edited draft still counts as the chain's note"
+
+
+def test_a_pre_anchor_draft_is_adopted_not_duplicated(client_with_flex, db):
+    """Notes written before group anchors existed carry only a group id.
+    The resync pins them to their chain before the rebuild replaces it."""
+    from app.models.journal import Note
+
+    _upload(client_with_flex, _short_put_assigned())
+    db.query(Note).update({Note.anchor_key: None})
+    db.commit()
+
+    _upload(client_with_flex, _short_put_assigned(), name="resync.xml")
+
+    db.expire_all()
+    notes = db.query(Note).all()
+    assert len(notes) == 1
+    assert notes[0].anchor_key is not None
+    assert notes[0].scope_ref == str(_chain(client_with_flex)["id"])
+
+
+def test_orphaned_copies_from_before_anchors_are_cleared(client_with_flex, db):
+    """The duplicates earlier syncs left behind point at groups that no
+    longer exist. Untouched ones go; anything a person edited stays."""
+    import datetime as _dt
+
+    from app.models.journal import Note, NoteScope
+
+    _upload(client_with_flex, _short_put_assigned())
+    now = _dt.datetime.now(_dt.timezone.utc)
+    for draft, body in ((1, "**Auto-draft — assignment on ACME.**\n\nstale"), (0, "**Auto-draft — assignment on ACME.**\n\nmine")):
+        db.add(
+            Note(
+                account_id=ACCOUNT,
+                scope=NoteScope.GROUP,
+                scope_ref="999999",
+                body_md=body,
+                draft=draft,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    db.commit()
+
+    _upload(client_with_flex, _short_put_assigned(), name="resync.xml")
+
+    bodies = [n["body_md"] for n in client_with_flex.get("/api/notes", params={"scope": "GROUP"}).json()["items"]]
+    assert not any(b.endswith("stale") for b in bodies)
+    assert any(b.endswith("mine") for b in bodies)
+    assert len(bodies) == 2
+
+
+# --- The delivery half of an assignment -------------------------------------
+#
+# IB lists the underlying's delivery in the OptionEAE section too, as a Buy
+# or Sell row next to the Assignment row. It used to be stored as an
+# UNKNOWN option event of its own.
+
+
+def _with_delivery(when: dt.date) -> Statement:
+    statement = _short_put_assigned()
+    statement.option_events.append(
+        OptionEaeRow(ACME_STOCK, transaction_type="Buy", when=when, quantity=100, trade_id="stk-open")
+    )
+    return statement
+
+
+def test_a_delivery_row_is_not_an_event_of_its_own(client_with_flex):
+    report = _upload(client_with_flex, _with_delivery(EXPIRY))
+
+    events = client_with_flex.get("/api/option-events").json()["items"]
+    assert "UNKNOWN" not in {e["event_type"] for e in events}
+    assert not [w for w in report["warnings"] if "OptionEAE" in w]
+
+
+def test_a_delivery_with_no_matching_assignment_is_reported(client_with_flex):
+    report = _upload(client_with_flex, _with_delivery(EXPIRY + dt.timedelta(days=3)))
+    assert any("has no matching assignment" in w for w in report["warnings"])
+
+
+def test_delivery_rows_stored_by_earlier_imports_are_removed(client_with_flex, db):
+    from app.models.option_event import OptionEvent, OptionEventType
+
+    _upload(client_with_flex, _short_put_assigned())
+    event = db.query(OptionEvent).filter(OptionEvent.event_type == OptionEventType.ASSIGNMENT).one()
+    db.add(
+        OptionEvent(
+            account_id=event.account_id,
+            import_file_id=event.import_file_id,
+            instrument_id=event.instrument_id,
+            occurred_on=event.occurred_on,
+            broker_trade_id="legacy-delivery",
+            event_type=OptionEventType.UNKNOWN,
+            raw_type="BUY",
+            quantity=100,
+            acknowledged=False,
+        )
+    )
+    db.commit()
+
+    _upload(client_with_flex, _short_put_assigned(), name="resync.xml")
+
+    events = client_with_flex.get("/api/option-events").json()["items"]
+    assert "UNKNOWN" not in {e["event_type"] for e in events}

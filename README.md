@@ -110,9 +110,10 @@ upsert of executions → rebuild trades → recompute metrics → reconcile → 
 new pipeline.
 
 **The sync is the path that matters.** With `SETTLED_FLEX_TOKEN` and `SETTLED_FLEX_QUERY_ID`
-set, an in-process scheduler runs the two-step Flex protocol at **05:00 ET** every trading
-day — after IB's overnight settlement and P&L processing, which is why several of §3.8's
-transient error codes exist at all.
+set, an in-process scheduler runs the two-step Flex protocol at **05:00 ET** on every
+morning that follows a trading day (so Saturday morning picks up Friday) — after IB's
+overnight settlement and P&L processing, which is why several of §3.8's transient error
+codes exist at all — and again at **20:00 ET** on trading days.
 
 - **A trailing 30-day window on every run, not "since last sync".** Trades get amended and
   same-day busts corrected, and a since-last-sync window would never see them again. The
@@ -397,8 +398,8 @@ export SETTLED_FLEX_TOKEN=...      # Client Portal -> Flex Web Service Configura
 export SETTLED_FLEX_QUERY_ID=...   # the Activity Flex Query id from §3.6
 ```
 
-With those set, the app schedules a sync for **05:00 ET daily** and skips days the market
-was closed. `POST /api/sync/run` triggers one on demand, and `python -m app.flex.diagnose`
+With those set, the app schedules a sync for **05:00 ET** on any morning after a trading
+day (Tuesday–Saturday, plus Monday) and **20:00 ET** on trading days, and skips the rest. `POST /api/sync/run` triggers one on demand, and `python -m app.flex.diagnose`
 probes the service read-only when a run fails opaquely. Without them, no scheduler starts at
 all — an upload-only deployment has no job failing every morning.
 

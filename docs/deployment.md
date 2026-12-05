@@ -28,7 +28,9 @@ localhost behind an SSH tunnel.
 
 - Docker Engine with the Compose plugin (`docker compose version`)
 - ~2GB disk to start: images are the bulk of it, the database grows slowly
-- **To be powered on at 05:00 ET most mornings.** This is the real
+- **To be powered on at 05:00 ET most mornings** (the scheduler also runs at
+  20:00 ET on trading days, and at 05:00 on Saturday for Friday's statement).
+  This is the real
   requirement, and it is worth being deliberate about — see "Why uptime
   matters more than it looks" below.
 

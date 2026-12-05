@@ -479,6 +479,13 @@ _EAE_TYPES = {
 }
 
 
+#: IB lists the *delivery* of an assignment or exercise in the same
+#: OptionEAE section: a row on the underlying with transactionType Buy or
+#: Sell, alongside the option's own Assignment/Exercise row. It is not an
+#: option event of its own — it is the other half of one.
+EAE_DELIVERY_TYPES = {"BUY", "SELL"}
+
+
 def normalize_eae_type(raw: str) -> str:
     return _EAE_TYPES.get(" ".join((raw or "").split()).lower(), (raw or "UNKNOWN").upper())
 

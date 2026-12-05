@@ -257,7 +257,7 @@ def rebuild_after_manual_change(db: Session, account_id: str) -> None:
         detach_option_events_from_groups,
         link_option_events,
     )
-    from app.journal.reanchor import reanchor_journal
+    from app.journal.reanchor import pin_group_note_anchors, reanchor_journal
     from app.journal.service import record_assignment_journal
     from app.models.settings_row import get_settings_row
     from app.performance.service import rebuild_benchmark_shadow
@@ -269,6 +269,7 @@ def rebuild_after_manual_change(db: Session, account_id: str) -> None:
 
     apply_split_factors(db, account_id)
     policy = get_settings_row(db).transfer_basis_policy
+    pin_group_note_anchors(db, account_id)
     rebuild_trades(db, account_id, BasisResolver(db, account_id, policy))
     link_option_events(db, account_id)
     detach_option_events_from_groups(db, account_id)

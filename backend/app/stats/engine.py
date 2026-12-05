@@ -55,6 +55,43 @@ class DayStat:
     cumulative_net_pnl: float
 
 
+def day_stats_from_trades(trades: list[TradeStat], calendar: list[dt.date]) -> list[DayStat]:
+    """The daily series for exactly the trades being measured.
+
+    The daily snapshots are account-wide: they hold every book's realized
+    P&L. Feeding them to a book-filtered summary made the monthly, yearly
+    and per-day figures (and every ratio built on the daily series) count
+    trades the headline total had correctly left out — the Holdings book
+    showed up inside Options Income's months. So the series is re-derived
+    from the same `TradeStat` rows as the totals, which makes
+    Σ months == total_net_pnl hold by construction.
+
+    `calendar` supplies the days with no closes (zeros matter to Sharpe and
+    friends); any close on a day outside it is still counted.
+    """
+    realized_net: dict[dt.date, float] = {d: 0.0 for d in calendar}
+    realized_gross: dict[dt.date, float] = {d: 0.0 for d in calendar}
+    for t in trades:
+        if t.closed_at is None or t.trading_day is None:
+            continue
+        realized_net[t.trading_day] = realized_net.get(t.trading_day, 0.0) + t.net_pnl
+        realized_gross[t.trading_day] = realized_gross.get(t.trading_day, 0.0) + t.gross_pnl
+
+    out: list[DayStat] = []
+    cumulative = 0.0
+    for day in sorted(realized_net):
+        cumulative += realized_net[day]
+        out.append(
+            DayStat(
+                trading_day=day,
+                realized_net=realized_net[day],
+                realized_gross=realized_gross[day],
+                cumulative_net_pnl=cumulative,
+            )
+        )
+    return out
+
+
 def _mean(xs: list[float]) -> float | None:
     return statistics.fmean(xs) if xs else None
 

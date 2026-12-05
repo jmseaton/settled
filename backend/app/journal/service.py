@@ -11,7 +11,7 @@ import datetime as dt
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.journal.anchors import anchor_key_for_trade
+from app.journal.anchors import anchor_key_for_group, anchor_key_for_trade
 from app.models.journal import (
     ASSIGNED_TAG,
     SYSTEM_TAG_GROUP,
@@ -241,32 +241,101 @@ def record_assignment_journal(db: Session, account_id: str) -> dict:
                 except JournalError:
                     continue
 
-        existing = (
-            db.query(Note)
-            .filter(
-                Note.account_id == account_id,
-                Note.scope == NoteScope.GROUP,
-                Note.scope_ref == str(chain.id),
+        # Chains get a new id on every rebuild, so "has this chain a note
+        # already?" is asked of the anchor, not the id — asking of the id
+        # wrote a fresh draft on every sync.
+        anchor = anchor_key_for_group(db, chain)
+        existing = None
+        if anchor is not None:
+            existing = (
+                db.query(Note)
+                .filter(
+                    Note.account_id == account_id,
+                    Note.scope == NoteScope.GROUP,
+                    Note.anchor_key == anchor,
+                )
+                .first()
             )
-            .first()
-        )
-        if existing is not None:
-            continue
+        if existing is None:
+            existing = (
+                db.query(Note)
+                .filter(
+                    Note.account_id == account_id,
+                    Note.scope == NoteScope.GROUP,
+                    Note.scope_ref == str(chain.id),
+                )
+                .first()
+            )
 
         event = events.get(chain.id)
         event_type = event.event_type.value.lower() if event else "assignment"
+        body = _draft_body(chain, event_type)
+
+        if existing is not None:
+            existing.scope_ref = str(chain.id)
+            if existing.anchor_key is None:
+                existing.anchor_key = anchor
+            # An untouched draft tracks the chain: its figures were a
+            # snapshot of the day it was written, and the chain keeps moving
+            # until the resulting position closes. Once edited it is the
+            # user's note and is never rewritten.
+            if existing.draft and existing.body_md != body:
+                existing.body_md = body
+                existing.updated_at = _now()
+            continue
+
         write_note(
             db,
             account_id,
             NoteScope.GROUP,
             str(chain.id),
-            body_md=_draft_body(chain, event_type),
+            body_md=body,
+            anchor_key=anchor,
             draft=True,
         )
         notes += 1
 
+    removed = _remove_orphaned_auto_drafts(db, account_id)
     db.flush()
-    return {"tagged": tagged, "notes": notes}
+    return {"tagged": tagged, "notes": notes, "orphaned_drafts_removed": removed}
+
+
+AUTO_DRAFT_PREFIX = "**Auto-draft — "
+
+
+def _remove_orphaned_auto_drafts(db: Session, account_id: str) -> int:
+    """Delete the duplicate drafts left behind before group notes had anchors.
+
+    Each sync used to write a new draft for the same chain and strand the
+    previous one on a group id that no longer existed. Those copies have no
+    anchor, point at nothing, and were never touched (editing a draft clears
+    the flag), so they carry nothing a person wrote. Anything edited, or
+    anchored and merely detached for now, is left alone.
+    """
+    from app.models.trade_group import TradeGroup
+
+    candidates = (
+        db.query(Note)
+        .filter(
+            Note.account_id == account_id,
+            Note.scope == NoteScope.GROUP,
+            Note.draft == 1,
+            Note.anchor_key.is_(None),
+        )
+        .all()
+    )
+    removed = 0
+    for note in candidates:
+        if not (note.body_md or "").startswith(AUTO_DRAFT_PREFIX):
+            continue
+        group = None
+        if note.scope_ref and note.scope_ref.isdigit():
+            group = db.get(TradeGroup, int(note.scope_ref))
+        if group is not None:
+            continue
+        db.delete(note)
+        removed += 1
+    return removed
 
 
 def _trade_for_execution(db: Session, execution_id: int | None) -> Trade | None:
