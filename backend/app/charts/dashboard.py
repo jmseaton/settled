@@ -73,7 +73,7 @@ DEFAULT_PANELS: list[Panel] = [
     Panel("pnl_underlying", "P&L by underlying", dimension="underlying", metric="net_pnl", limit=10),
     Panel("rolling_expectancy", "Rolling expectancy", kind="special", metric="expectancy", window=20),
     Panel("commissions_month", "Commissions by month", dimension="month", metric="commissions"),
-    Panel("duration_pnl", "P&L by hold time", dimension="hold_time", metric="avg_pnl"),
+    Panel("duration_pnl", "Average P&L per trade by hold time", dimension="hold_time", metric="avg_pnl"),
     Panel("dte_ror", "Return on risk by DTE", dimension="dte_at_open", metric="return_on_risk"),
 ]
 

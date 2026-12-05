@@ -323,3 +323,27 @@ def test_calendar_rejects_a_month_without_a_year(client_with_flex):
         client_with_flex.get("/api/calendar", params={"year": 2026, "month": 13}).status_code
         == 400
     )
+
+
+def test_hold_time_bands_are_disjoint_ranges():
+    """Each trade lands in exactly one band, and the label names that band's
+    range — "30 days or less" read as if it held every shorter trade too."""
+    closed = dt.datetime(2031, 6, 30, 15, 0, tzinfo=dt.timezone.utc)
+    expected = {
+        0: "Intraday",
+        1: "1 day",
+        2: "2–3 days",
+        3: "2–3 days",
+        4: "4–7 days",
+        14: "8–14 days",
+        15: "15–30 days",
+        30: "15–30 days",
+        31: "31–90 days",
+        91: "Over 90 days",
+    }
+    for days, label in expected.items():
+        unit = _unit(closed=closed, opened_at=closed - dt.timedelta(days=days))
+        assert DIMENSIONS["hold_time"](unit).label == label, days
+
+    labels = [DIMENSIONS["hold_time"](_unit(closed=closed, opened_at=closed - dt.timedelta(days=d))).label for d in range(0, 120)]
+    assert not any("or less" in label for label in labels)
