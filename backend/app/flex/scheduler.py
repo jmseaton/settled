@@ -1,13 +1,22 @@
 """§3.8 — the daily sync schedule.
 
-Cadence is once daily at 05:00 ET. The hour matters: IB's overnight
-settlement and P&L processing must finish before the statement is final,
-and several of the transient error codes in §3.8 exist precisely because it
-often isn't ready earlier.
+Two runs a day, both in Eastern time:
 
-Days the market was closed are skipped. Nothing is lost by skipping —
-because the window is a trailing 30 days (§3.8), Monday's run covers the
-whole weekend automatically, including Sunday-evening futures sessions.
+- **05:00 — the morning run.** The hour matters: IB's overnight settlement
+  and P&L processing must finish before the statement is final, and several
+  of the transient error codes in §3.8 exist precisely because it often
+  isn't ready earlier. It fires on any morning that follows a trading day,
+  as well as on trading days themselves — so **Saturday** morning picks up
+  Friday's statement instead of leaving it until Monday, and a holiday
+  morning still collects the day before it.
+- **20:00 — the evening run**, on trading days. A second chance at the same
+  statement on the same day: if the morning run failed transiently, or the
+  statement was late, the data does not wait a full day for the next try.
+
+Mornings that follow a closed day (Sunday, the day after a holiday) and
+evenings of closed days are skipped. Nothing is lost by skipping — the
+window is trailing (§3.8), so the next run covers the gap, including
+Sunday-evening futures sessions.
 
 **Why an advisory lock.** APScheduler ticks inside the application process,
 so running two uvicorn workers would give you two schedulers and two
@@ -45,6 +54,13 @@ ADVISORY_LOCK_KEY = 0x5E77_1ED0
 SYNC_HOUR_ET = 5
 SYNC_MINUTE_ET = 0
 
+EVENING_JOB_ID = "evening_flex_sync"
+EVENING_SYNC_HOUR_ET = 20
+EVENING_SYNC_MINUTE_ET = 0
+
+MORNING = "morning"
+EVENING = "evening"
+
 _scheduler: BackgroundScheduler | None = None
 
 
@@ -67,18 +83,34 @@ def advisory_lock(key: int = ADVISORY_LOCK_KEY):
         connection.close()
 
 
-def should_run_today(today: dt.date) -> bool:
-    return is_trading_day(today)
+def should_run_today(today: dt.date, slot: str = EVENING) -> bool:
+    """Whether a run in `slot` on `today` has anything to collect.
+
+    The evening run wants today's statement, so today must be a trading
+    day. The morning run collects the day before as well, so it also runs
+    the morning after any trading day — Saturday after Friday, a holiday
+    after the day before it.
+    """
+    if is_trading_day(today):
+        return True
+    if slot == MORNING:
+        return is_trading_day(today - dt.timedelta(days=1))
+    return False
 
 
-def run_scheduled_sync(now: dt.datetime | None = None) -> str:
+def _slot_for(now: dt.datetime) -> str:
+    return MORNING if now.astimezone(EASTERN).hour < 12 else EVENING
+
+
+def run_scheduled_sync(now: dt.datetime | None = None, slot: str | None = None) -> str:
     """The job body. Returns a short reason string, which is what the tests
     assert on and what gets logged."""
     now = now or dt.datetime.now(EASTERN)
     today = now.astimezone(EASTERN).date()
+    slot = slot or _slot_for(now)
 
-    if not should_run_today(today):
-        logger.info("Skipping sync on %s: not a trading day", today)
+    if not should_run_today(today, slot):
+        logger.info("Skipping %s sync on %s: nothing new to collect", slot, today)
         return "skipped_non_trading_day"
 
     settings = get_settings()
@@ -120,18 +152,20 @@ def start_scheduler() -> BackgroundScheduler | None:
         return _scheduler
 
     _scheduler = BackgroundScheduler(timezone=EASTERN)
-    _scheduler.add_job(
-        run_scheduled_sync,
-        CronTrigger(hour=SYNC_HOUR_ET, minute=SYNC_MINUTE_ET, timezone=EASTERN),
-        id=JOB_ID,
-        # A missed run (laptop asleep, container restarting) should still
-        # fire rather than be dropped, and overlapping runs coalesce into
-        # one — the window is trailing, so a single catch-up covers the gap.
-        misfire_grace_time=6 * 60 * 60,
-        coalesce=True,
-        max_instances=1,
-        replace_existing=True,
-    )
+    for job_id, trigger, slot in _jobs():
+        _scheduler.add_job(
+            run_scheduled_sync,
+            trigger,
+            kwargs={"slot": slot},
+            id=job_id,
+            # A missed run (laptop asleep, container restarting) should still
+            # fire rather than be dropped, and overlapping runs coalesce into
+            # one — the window is trailing, so a single catch-up covers the gap.
+            misfire_grace_time=6 * 60 * 60,
+            coalesce=True,
+            max_instances=1,
+            replace_existing=True,
+        )
     _scheduler.start()
     logger.info("Scheduler started; next run at %s", next_run_at())
     return _scheduler
@@ -144,11 +178,26 @@ def shutdown_scheduler() -> None:
         _scheduler = None
 
 
+def _jobs() -> list[tuple[str, CronTrigger, str]]:
+    return [
+        (JOB_ID, CronTrigger(hour=SYNC_HOUR_ET, minute=SYNC_MINUTE_ET, timezone=EASTERN), MORNING),
+        (
+            EVENING_JOB_ID,
+            CronTrigger(hour=EVENING_SYNC_HOUR_ET, minute=EVENING_SYNC_MINUTE_ET, timezone=EASTERN),
+            EVENING,
+        ),
+    ]
+
+
 def next_run_at() -> dt.datetime | None:
     if _scheduler is None:
         return None
-    job = _scheduler.get_job(JOB_ID)
-    return job.next_run_time if job else None
+    times = [
+        job.next_run_time
+        for job in (_scheduler.get_job(job_id) for job_id, _, _ in _jobs())
+        if job is not None and job.next_run_time is not None
+    ]
+    return min(times) if times else None
 
 
 def next_effective_run_at() -> dt.datetime | None:
@@ -159,18 +208,29 @@ def next_effective_run_at() -> dt.datetime | None:
     that to a user answers the wrong question: what they want to know is
     when the data will next refresh.
     """
-    fires_at = next_run_at()
-    if fires_at is None:
+    if next_run_at() is None:
         return None
-    cursor = fires_at
-    while not is_trading_day(cursor.astimezone(EASTERN).date()):
-        cursor += dt.timedelta(days=1)
-    return cursor
+    return _next_effective(dt.datetime.now(EASTERN))
+
+
+def _next_effective(after: dt.datetime) -> dt.datetime:
+    """The earliest fire, across both slots, whose run will actually sync."""
+    best: dt.datetime | None = None
+    for _, trigger, slot in _jobs():
+        cursor = trigger.get_next_fire_time(None, after.astimezone(EASTERN))
+        for _ in range(14):
+            if should_run_today(cursor.astimezone(EASTERN).date(), slot):
+                break
+            cursor = trigger.get_next_fire_time(cursor, cursor + dt.timedelta(seconds=1))
+        if best is None or cursor < best:
+            best = cursor
+    return best
 
 
 def scheduled_next_run(after: dt.datetime) -> dt.datetime:
     """What the schedule *would* produce, independent of a running
     scheduler — so the UI can state the cadence even when no scheduler is
     running (no credentials, or a deployment driving sync by cron)."""
-    trigger = CronTrigger(hour=SYNC_HOUR_ET, minute=SYNC_MINUTE_ET, timezone=EASTERN)
-    return trigger.get_next_fire_time(None, after.astimezone(EASTERN))
+    return min(
+        trigger.get_next_fire_time(None, after.astimezone(EASTERN)) for _, trigger, _ in _jobs()
+    )

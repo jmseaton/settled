@@ -10,6 +10,7 @@ from app.stats.engine import (
     TradeStat,
     compute_pnl_summary,
     compute_ratios,
+    day_stats_from_trades,
 )
 
 
@@ -105,3 +106,18 @@ def test_empty_input_does_not_crash():
     assert summary["trade_count"] == 0
     assert ratios["win_rate"] is None
     assert ratios["max_drawdown"] == 0.0
+
+
+def test_day_series_is_built_from_the_measured_trades():
+    trades = [_trade(100.0, 3), _trade(-40.0, 3), _trade(25.0, 5)]
+    calendar = [dt.date(2026, 6, d) for d in range(2, 7)]
+    days = day_stats_from_trades(trades, calendar)
+
+    assert [d.trading_day for d in days] == calendar, "quiet days kept as zeros"
+    assert [d.realized_net for d in days] == [0.0, 60.0, 0.0, 25.0, 0.0]
+    assert days[-1].cumulative_net_pnl == 85.0
+
+
+def test_a_close_outside_the_calendar_still_counts():
+    days = day_stats_from_trades([_trade(10.0, 9)], [dt.date(2026, 6, 1)])
+    assert sum(d.realized_net for d in days) == 10.0

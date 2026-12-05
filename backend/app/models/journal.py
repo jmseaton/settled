@@ -122,10 +122,10 @@ class Note(Base):
     account_id: Mapped[str] = mapped_column(String(32), index=True)
     scope: Mapped[NoteScope] = mapped_column(Enum(NoteScope, native_enum=False), index=True)
     scope_ref: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    #: For TRADE-scoped notes, the durable anchor; `scope_ref` holds the
-    #: currently-resolved trade id and is refreshed on every rebuild. Day,
-    #: group and general notes need no anchor — a date is not derived from
-    #: anything, and a group is re-derived deterministically.
+    #: For TRADE- and GROUP-scoped notes, the durable anchor; `scope_ref`
+    #: holds the currently-resolved trade or group id and is refreshed on
+    #: every rebuild, since both are re-derived with new ids. Day and general
+    #: notes need no anchor — a date is not derived from anything.
     anchor_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     body_md: Mapped[str] = mapped_column(Text, default="")
     #: §5.4 auto-creates a draft note on an assignment. Drafts are listed

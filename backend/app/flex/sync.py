@@ -86,8 +86,9 @@ def broker_today() -> dt.date:
     not happened yet — which is answered with 1003, statement not
     available, and reads like a broken token rather than a clock.
 
-    The scheduled path never saw it, because 05:00 ET is a time of day when
-    the two calendars agree; only the on-demand button could reach it.
+    The 05:00 scheduled run never saw it, because that is a time of day when
+    the two calendars agree. The 20:00 ET evening run is exactly the case
+    this guards, which is why the window is built here and not from UTC.
     """
     return dt.datetime.now(EASTERN).date()
 

@@ -24,7 +24,7 @@ from app.importer.option_events import (
     link_option_events,
     replace_option_events,
 )
-from app.journal.reanchor import reanchor_journal
+from app.journal.reanchor import pin_group_note_anchors, reanchor_journal
 from app.journal.service import record_assignment_journal
 from app.trades.assignment import rebuild_assignment_chains
 from app.importer.instruments import get_or_create_instrument
@@ -228,6 +228,9 @@ def import_file(
     ):
         settings_row.tracking_start_value_ibkr = parsed.nav.starting_value
 
+    # Group notes from before group anchors existed get one now, while the
+    # groups they point at still exist; the rebuild below replaces them.
+    pin_group_note_anchors(db, account_id)
     rebuild_trades(db, account_id, BasisResolver(db, account_id, policy))
     # §5.4 — linking needs the executions in place but not the trades, and
     # chains are built from trades, so the two straddle the rebuild.

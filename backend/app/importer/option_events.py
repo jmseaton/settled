@@ -23,6 +23,7 @@ from app.models.enums import AssetClass, Right
 from app.models.execution import Execution
 from app.models.instrument import Instrument
 from app.models.option_event import OptionEvent, OptionEventType
+from app.parsers.flex import EAE_DELIVERY_TYPES
 
 #: How far either side of the event date to look for the underlying leg.
 #: Assignment and the resulting position are same-dated in IB's records,
@@ -53,8 +54,13 @@ def replace_option_events(db: Session, parsed, record, account_id: str, warnings
         for e in db.query(OptionEvent).filter(OptionEvent.account_id == account_id).all()
     }
 
+    deliveries = [e for e in parsed.option_events if e.transaction_type in EAE_DELIVERY_TYPES]
+    events = [e for e in parsed.option_events if e.transaction_type not in EAE_DELIVERY_TYPES]
+    _check_deliveries(deliveries, events, warnings)
+    _remove_stored_deliveries(db, account_id)
+
     written = 0
-    for event in parsed.option_events:
+    for event in events:
         instrument = get_or_create_instrument(db, event.symbol, 1.0, warnings)
         key = (instrument.id, event.occurred_on, event.broker_trade_id)
         row = existing.get(key)
@@ -92,6 +98,49 @@ def replace_option_events(db: Session, parsed, record, account_id: str, warnings
 
     db.flush()
     return written
+
+
+def _check_deliveries(deliveries, events, warnings: list[str]) -> None:
+    """Cross-check each delivery row against the event it belongs to.
+
+    The delivery is not stored: the underlying execution it describes is
+    already imported as a trade, and the assignment event is linked to that
+    execution. What the row is still good for is confirming the broker's
+    two halves agree. A delivery with no assignment or exercise on the same
+    day and underlying is worth saying out loud, since the linker will not
+    see it. Quantity is compared for futures options, which deliver one
+    future per contract; equity deliveries are in shares, so only the
+    contract and date are matched there.
+    """
+    for delivery in deliveries:
+        symbol = delivery.symbol.broker_symbol
+
+        def _matches(e) -> bool:
+            if e.occurred_on != delivery.occurred_on:
+                return False
+            if e.transaction_type not in ("ASSIGNMENT", "EXERCISE"):
+                return False
+            if (e.underlying_symbol or "") != symbol:
+                return False
+            if e.symbol.asset_class == AssetClass.FOP:
+                return abs(abs(e.quantity) - abs(delivery.quantity)) <= QTY_TOLERANCE
+            return True
+
+        if not any(_matches(e) for e in events):
+            warnings.append(
+                f"OptionEAE delivery of {delivery.quantity:g} {symbol} on {delivery.occurred_on} "
+                "has no matching assignment or exercise in the same statement (§5.4)."
+            )
+
+
+def _remove_stored_deliveries(db: Session, account_id: str) -> None:
+    """Earlier imports stored delivery rows as UNKNOWN option events. They
+    were never events, and they sat unlinked in the events list."""
+    db.query(OptionEvent).filter(
+        OptionEvent.account_id == account_id,
+        OptionEvent.event_type == OptionEventType.UNKNOWN,
+        OptionEvent.raw_type.in_(sorted(EAE_DELIVERY_TYPES)),
+    ).delete(synchronize_session=False)
 
 
 #: §5.4's direction table. Keyed on (right, the option position's sign):
